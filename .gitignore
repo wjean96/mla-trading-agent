@@ -1,0 +1,45 @@
+# --- secrets (NEVER commit API keys) ---
+.env
+*.env
+*_keys.env
+.news_keys.env
+
+# --- large artifacts ---
+data/raw/
+data/processed/
+data/news/
+data/signals/
+data/sft/
+# canonical SQLite store (source of truth; back up separately)
+data/store/
+!data/sample/
+models/
+*.safetensors
+*.bin
+*.parquet
+*.jsonl
+*.csv
+!data/sample/**
+
+# --- released LoRA adapters ---
+# Track only the small config + model card; the weights (*.safetensors) ship via GitHub
+# Releases (clickable download in the README), so they never bloat the git history.
+!checkpoints/**/*.json
+!checkpoints/**/*.md
+
+# --- logs / outputs ---
+*.log
+outputs/
+wandb/
+# backtest run output — regenerate with mla.eval.backtest + mla.viz.backtest_charts
+results/backtest/
+
+# --- python ---
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+*.egg-info/
+.DS_Store
+configs/local.yaml

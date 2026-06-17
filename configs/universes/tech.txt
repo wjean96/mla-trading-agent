@@ -1,0 +1,11 @@
+# Example hand-curated universe (mega-cap tech). One ticker per line; # comments ok.
+# Point to it from configs/default.yaml:  project.universe: configs/universes/tech.txt
+NVDA
+AAPL
+MSFT
+GOOGL
+AMZN
+META
+TSLA
+AVGO
+AMD

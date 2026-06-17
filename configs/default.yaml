@@ -1,0 +1,173 @@
+# MLA Trading Agent — default configuration
+# Copy to configs/local.yaml and edit. Do not commit secrets.
+
+project:
+  # universe = inline list  OR  a path to a file (one ticker per line, # comments ok).
+  # Generate index files with:  python -m mla.data.universe --index sp500
+  # universe: [NVDA, AAPL]
+  universe: configs/universes/tech.txt
+  start: "2011-01-01"        
+  end:   "2026-06-05"
+  bar: daily
+  strategy: long_only
+
+# Shared market / macro universe (collected ONCE by `mla.data.sources.market`, merged into every
+# ticker panel). Add/remove assets here without touching code.
+market:
+  price_assets:             # feature: close + 1-day return
+    gold:   "GC=F"
+    dxy:    "DX-Y.NYB"
+    oil:    "CL=F"
+    sp500:  "^GSPC"
+    nasdaq: "^IXIC"
+  rate_assets:              # feature: level + daily change (%p)
+    ust_10y: "^TNX"
+    ust_5y:  "^FVX"
+    ust_30y: "^TYX"
+    tbill_3m: "^IRX"
+  vix: "^VIX"               # feature: level + change
+  fred:                     # monthly macro (level + YoY/MoM where applicable)
+    fed_funds: FEDFUNDS
+    cpi:       CPIAUCSL
+    core_cpi:  CPILFESL
+  term_spread: [ust_10y, tbill_3m]   # optional derived spread (both must be in rate_assets)
+  collect_start: "2000-01-01"        # earlier than the training window, for indicator lookback
+
+paths:
+  data_dir: data
+  models_dir: models
+  results_dir: results
+
+# [2] hybrid signal labeling -------------------------------------------------
+# Barriers are volatility-adaptive so the same settings work across tickers:
+#   sigma_H        = volatility_20d (daily %) * sqrt(horizon)   # per ticker/day
+#   upper_barrier% = barrier_up_k * sigma_H
+#   lower_barrier% = barrier_dn_k * sigma_H
+# (up_k=1.0 / dn_k=0.75 reproduces ~ +8% / -6% for NVDA.)
+labeling:
+  horizon: 10               # triple-barrier look-forward (trading days)
+  barrier_up_k: 1.0         # upper barrier in units of the H-day expected move
+  barrier_dn_k: 0.75        # lower barrier in units of the H-day expected move
+  rsi_oversold: 35
+  rsi_overbought: 70
+  bollinger_low: 0.10
+  bollinger_high: 0.90
+  zone_gap: 3               # merge adjacent signals within N trading days
+
+# ============================== MODELS ======================================
+# TWO student models are deployed at run time (both small, LoRA-fine-tuned):
+#   [A] news summarizer (Qwen3-0.6B) — condenses each day's news into a structured summary
+#   [B] trading agent   (Qwen3-1.7B) — takes the summary + indicators + position and outputs
+#                                       the action / reason / confidence / risk_control
+# ONE large teacher (Qwen3-Next-80B) creates the training labels for BOTH students, then is
+# discarded — it is never run at deploy time.
+#
+# `llm` is the shared CONNECTION to an LLM backend (used to RUN the teacher for both labeling
+# jobs — news summaries and trading reasons):
+#   openai: hosted (no GPU needed), key in OPENAI_API_KEY.
+#   vllm:   local OpenAI-compatible server (e.g. serve Qwen3-Next), no per-call cost.
+llm:
+  backend: vllm                   # local server (5090 x4); openai for no-GPU users
+  openai_model: gpt-4o-mini      # cheap; summarization is easy
+  vllm_model: qwen3-next-80b
+  vllm_base_url: http://localhost:8000/v1
+
+# News -> daily news_features (one LLM call per day, not per article). The teacher (llm backend)
+# produces these summaries; they become BOTH a feature for the trading agent AND the training
+# labels for the 0.6B summarizer student [A] below.
+news_summary:
+  max_articles_per_day: 8        # cap input volume (cost stays flat as data grows)
+  window_days: 2                 # include the date + N prior calendar days
+  workers: 32                    # concurrent requests (vLLM batches them; use 1 for sequential)
+
+# [A] STUDENT — NEWS SUMMARIZER ---------------------------------------------
+# Distilled from the teacher's news summaries: learns articles -> structured summary.
+# Get the base once (into the repo, so a fresh clone is self-contained):
+#   git lfs install && git clone --depth 1 https://huggingface.co/Qwen/Qwen3-0.6B models/base/Qwen3-0.6B
+# base_model may be a local path (relative to the repo root) OR a Hugging Face id.
+news_summarizer:
+  base_model: models/base/Qwen3-0.6B   # tiny; summarization is an easy task
+  method: lora
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: all-linear
+  epochs: 3
+  batch_size: 4                 # small: the loss logits (seq x vocab) dominate memory, not the model
+  grad_accum: 4                 # effective batch 16
+  lr: 2.0e-4
+  max_length: 2048
+  train_file: sft_news_train.jsonl   # under <data_dir>/sft/
+  val_file:   sft_news_val.jsonl
+
+# [3] candidate building -----------------------------------------------------
+candidates:
+  hold_per_side: 110        # Hold Cash / Hold Long samples each (balance)
+
+# TEACHER (label-only; not deployed) -----------------------------------------
+# Large LLM that writes the `reason` for each labeled decision. Used ONLY to build the training
+# set for the trading agent [B], then discarded — it is never run at trade time.
+teacher:
+  model: qwen3-next-80b
+  base_url: http://localhost:8000/v1
+  temperature: 0.2
+  max_tokens: 1400
+
+# [B] STUDENT — TRADING AGENT -----------------------------------------------
+# The model you actually deploy to trade. Distilled from the teacher's reason labels: learns
+# (news summary + indicators + position) -> action / reason / confidence / risk_control.
+# Pay the big teacher once; run this small model forever.
+# Get the base once (into the repo, so a fresh clone is self-contained):
+#   git lfs install && git clone --depth 1 https://huggingface.co/Qwen/Qwen3-1.7B models/base/Qwen3-1.7B
+trading_agent:
+  base_model: models/base/Qwen3-1.7B   # bigger than the summarizer — the harder, core task
+  # Larger bases also work — e.g. Qwen3-4B (clone it and set the path here, or pass
+  # `--model models/base/Qwen3-4B`); the output adapter folder is named after the base.
+  method: lora              # bf16 LoRA: train tiny adapters, keep the base frozen
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: all-linear   # q,k,v,o + gate,up,down on every block
+  epochs: 5
+  batch_size: 4
+  grad_accum: 4             # effective batch 16
+  lr: 2.0e-4
+  max_length: 2048
+  train_file: sft_train.jsonl   # under <data_dir>/sft/ (pooled across tickers)
+  val_file:   sft_val.jsonl
+
+# evaluation -----------------------------------------------------------------
+# Build data ONCE over the full window; train and backtest are just date-windowed views.
+#   training  uses SFT rows with date <= train_cutoff
+#   backtest  runs the trained agent on backtest.start..end (a held-out OOS window)
+# Keep these two in one file so the train/test boundary never drifts (no leakage, no gap).
+eval:
+  train_cutoff: "2024-12-31"      # training uses only SFT rows with date <= this
+  backtest:
+    universe: [NVDA, AAPL]        # tickers to backtest (subset of project.universe)
+    start: "2025-01-01"
+    end:   "2025-12-31"
+    initial_cash: 10000
+
+# action space (long-only position state machine) ---------------------------
+# The trading agent outputs exactly ONE action. The legal actions depend on the current
+# position; this state machine is enforced during candidate building / labeling so the agent
+# never sees (or learns) an illegal move — e.g. you cannot "Sell" while holding cash.
+action:
+  space: [Open Long, Hold Cash, Hold Long, Sell]   # the only valid outputs
+  transitions:                # current position -> actions allowed from it
+    cash: [Open Long, Hold Cash]    # enter a position, or stay flat
+    long: [Sell, Hold Long]         # exit the position, or keep holding
+  entry: Open Long            # action that opens a position (cash -> long)
+  exit:  Sell                 # action that closes a position (long -> cash)
+
+# scenario taxonomy (rule-based, priority top->bottom) -----------------------
+scenario:
+  event_shock:   "vix_close > 30 OR max_drawdown_20d <= -20"
+  uptrend:       "return_20d > 5 AND ma20_slope == rising"
+  downtrend:     "return_20d < -5 AND ma20_slope == falling"
+  high_volatility: "vix_close > 22 OR vix_change_1d > 4"
+  sideways:      "otherwise"
+
+# API keys: set via environment / local .env (never commit)
+#   ALPHAVANTAGE_API_KEY, FINNHUB_API_KEY
